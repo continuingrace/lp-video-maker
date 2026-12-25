@@ -517,11 +517,13 @@ export default function LPVideoMaker() {
   const [extraTexts, setExtraTexts] = useState<ExtraTextItem[]>([]);
   const [accent, setAccent] = useState("#e2ff62");
   const [isPreviewing, setIsPreviewing] = useState(false);
+  const [isPreviewHidden, setIsPreviewHidden] = useState(false);
   const [isRendering, setIsRendering] = useState(false);
   const [isRenderPaused, setIsRenderPaused] = useState(false);
   const [progress, setProgress] = useState(0);
   const [output, setOutput] = useState<{ url: string; file: File } | null>(null);
   const [message, setMessage] = useState("");
+  const [saveMessage, setSaveMessage] = useState("");
   const [installHint, setInstallHint] = useState(false);
   const [projectStatus, setProjectStatus] = useState("저장한 프로젝트를 확인하는 중이에요.");
   const [projectSavedAt, setProjectSavedAt] = useState<number | null>(null);
@@ -1006,6 +1008,15 @@ export default function LPVideoMaker() {
     setIsRenderPaused(false);
   }
 
+  function hidePreview() {
+    if (isPreviewing && !isRendering) {
+      audioRef.current?.pause();
+      stopAnimationLoop();
+      setIsPreviewing(false);
+    }
+    setIsPreviewHidden(true);
+  }
+
   async function togglePreview() {
     try {
       await ensureAudioGraph();
@@ -1148,11 +1159,12 @@ export default function LPVideoMaker() {
         return;
       }
 
-      const finalType = recorder.mimeType || mimeType || "video/mp4";
-      const extension = finalType.includes("webm") ? "webm" : "mp4";
-      const blob = new Blob(chunks, { type: finalType });
-      const file = new File([blob], `${fileStem(audioFile.name)}-LP.${extension}`, { type: finalType });
-      setOutput({ url: URL.createObjectURL(blob), file });
+      const finalType = (recorder.mimeType || mimeType || "video/mp4").split(";")[0].trim();
+      const extension = finalType === "video/webm" ? "webm" : "mp4";
+      const file = new File(chunks, `${fileStem(audioFile.name)}-LP.${extension}`, { type: finalType });
+      if (file.size === 0) throw new Error("완성 영상에 기록된 데이터가 없어요. ‘용량 절약’으로 다시 만들어 주세요.");
+      setSaveMessage("");
+      setOutput({ url: URL.createObjectURL(file), file });
       setProgress(1);
       setIsRendering(false);
       paintStill();
@@ -1173,18 +1185,20 @@ export default function LPVideoMaker() {
 
   async function shareOutput() {
     if (!output) return;
+    const shareData = { files: [output.file] };
     try {
-      if (navigator.canShare?.({ files: [output.file] })) {
-        await navigator.share({ files: [output.file], title: "LP 영상" });
-      } else {
-        const anchor = document.createElement("a");
-        anchor.href = output.url;
-        anchor.download = output.file.name;
-        anchor.click();
+      if (!navigator.share || !navigator.canShare?.(shareData)) {
+        setSaveMessage("이 브라우저에서 영상 공유를 지원하지 않아요. 아래 ‘영상 파일 다운로드’를 눌러 주세요.");
+        return;
       }
+
+      setSaveMessage("");
+      await navigator.share(shareData);
     } catch (error) {
-      if (error instanceof DOMException && error.name === "AbortError") return;
-      setMessage("공유창을 열지 못했어요. 아래 영상의 메뉴에서 저장해 주세요.");
+      const wasAborted = error instanceof DOMException && error.name === "AbortError";
+      setSaveMessage(wasAborted
+        ? "공유창이 닫혔어요. 파일로 받으려면 아래 ‘영상 파일 다운로드’를 눌러 주세요."
+        : "공유창을 열 수 없어요. 아래 ‘영상 파일 다운로드’를 눌러 주세요.");
     }
   }
 
@@ -1203,7 +1217,7 @@ export default function LPVideoMaker() {
 
       <section className="maker-grid">
         <div className="preview-column">
-          <div className={`canvas-shell ratio-${ratio}`}>
+          <div id="design-preview" className={`canvas-shell ratio-${ratio}`} hidden={isPreviewHidden}>
             <canvas ref={canvasRef} aria-label="LP 영상 미리보기" />
             {!imageFile && (
               <div className="empty-preview">
@@ -1211,11 +1225,33 @@ export default function LPVideoMaker() {
                 <p>사진을 고르면<br />LP 라벨이 완성돼요</p>
               </div>
             )}
+            <button
+              type="button"
+              className="preview-button"
+              aria-controls="design-preview"
+              aria-expanded="true"
+              onClick={hidePreview}
+              style={{ position: "absolute", top: 8, right: 8, width: "auto", margin: 0, padding: "0 12px", background: "var(--paper)" }}
+            >
+              미리보기 숨기기
+            </button>
           </div>
-          <button className="preview-button" onClick={togglePreview} disabled={!audioFile || isRendering}>
-            <span aria-hidden="true">{isPreviewing ? "Ⅱ" : "▶"}</span>
-            {isPreviewing ? "미리보기 멈춤" : "소리와 함께 미리보기"}
-          </button>
+          {isPreviewHidden ? (
+            <button
+              type="button"
+              className="preview-button"
+              aria-controls="design-preview"
+              aria-expanded="false"
+              onClick={() => setIsPreviewHidden(false)}
+            >
+              미리보기 다시 보기
+            </button>
+          ) : (
+            <button className="preview-button" onClick={togglePreview} disabled={!audioFile || isRendering}>
+              <span aria-hidden="true">{isPreviewing ? "Ⅱ" : "▶"}</span>
+              {isPreviewing ? "미리보기 멈춤" : "소리와 함께 미리보기"}
+            </button>
+          )}
           {installHint && (
             <p className="install-tip"><span aria-hidden="true">↥</span> Safari의 공유 버튼 → <b>홈 화면에 추가</b>를 누르면 앱처럼 쓸 수 있어요.</p>
           )}
@@ -1440,7 +1476,11 @@ export default function LPVideoMaker() {
               <div className="output-heading"><span>✓</span><div><h2>영상이 완성됐어요</h2><p>{output.file.name} · {formatBytes(output.file.size)}</p></div></div>
               <video src={output.url} controls playsInline preload="metadata" />
               <button className="share-button" onClick={shareOutput}>아이폰에 저장 · 공유</button>
-              <p>공유창에서 <b>비디오 저장</b> 또는 <b>파일에 저장</b>을 선택하세요.</p>
+              <a className="make-button" href={output.url} download={output.file.name} style={{ textDecoration: "none" }}>
+                영상 파일 다운로드
+              </a>
+              <p>공유창에서 <b>비디오 저장</b> 또는 <b>파일에 저장</b>을 선택할 수 있어요.</p>
+              {saveMessage && <p role="status">{saveMessage}</p>}
             </section>
           )}
         </div>
