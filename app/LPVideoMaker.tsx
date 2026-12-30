@@ -84,7 +84,7 @@ const RATIOS: Record<RatioKey, { label: string; ratio: number }> = {
 const QUALITIES: Record<QualityKey, { label: string; width: number; bitrate: number; audioBitrate: number; fps: number; hint: string; fixedWidth?: boolean }> = {
   fast: { label: "빠른 저용량", width: 1080, bitrate: 1_050_000, audioBitrate: 96_000, fps: 15, hint: "15fps", fixedWidth: true },
   compact: { label: "용량 절약", width: 720, bitrate: 1_400_000, audioBitrate: 128_000, fps: 30, hint: "추천" },
-  full: { label: "고화질", width: 1080, bitrate: 3_000_000, audioBitrate: 128_000, fps: 30, hint: "Full HD" },
+  full: { label: "고화질", width: 1080, bitrate: 9_000_000, audioBitrate: 128_000, fps: 30, hint: "고선명" },
 };
 
 function formatTime(seconds: number) {
@@ -387,8 +387,10 @@ function drawFrame(
   ctx.arc(0, 0, labelRadius, 0, Math.PI * 2);
   ctx.clip();
   const centerImage = labelImage ?? backgroundImage;
-  if (centerImage) coverImage(ctx, centerImage, -labelRadius, -labelRadius, labelRadius * 2, labelRadius * 2, labelZoom, labelOffsetX, labelOffsetY);
-  else {
+  if (centerImage) {
+    ctx.imageSmoothingQuality = "high";
+    coverImage(ctx, centerImage, -labelRadius, -labelRadius, labelRadius * 2, labelRadius * 2, labelZoom, labelOffsetX, labelOffsetY);
+  } else {
     ctx.fillStyle = accent;
     ctx.fillRect(-labelRadius, -labelRadius, labelRadius * 2, labelRadius * 2);
   }
@@ -524,6 +526,7 @@ export default function LPVideoMaker() {
   const [output, setOutput] = useState<{ url: string; file: File } | null>(null);
   const [message, setMessage] = useState("");
   const [saveMessage, setSaveMessage] = useState("");
+  const [isSharing, setIsSharing] = useState(false);
   const [installHint, setInstallHint] = useState(false);
   const [projectStatus, setProjectStatus] = useState("저장한 프로젝트를 확인하는 중이에요.");
   const [projectSavedAt, setProjectSavedAt] = useState<number | null>(null);
@@ -1184,21 +1187,21 @@ export default function LPVideoMaker() {
   }
 
   async function shareOutput() {
-    if (!output) return;
+    if (!output || isSharing) return;
     const shareData = { files: [output.file] };
     try {
       if (!navigator.share || !navigator.canShare?.(shareData)) {
-        setSaveMessage("이 브라우저에서 영상 공유를 지원하지 않아요. 아래 ‘영상 파일 다운로드’를 눌러 주세요.");
+        setSaveMessage("이 환경에서는 영상 파일을 바로 공유할 수 없어요. 위에서 파일을 내려받아 주세요.");
         return;
       }
 
+      setIsSharing(true);
       setSaveMessage("");
       await navigator.share(shareData);
-    } catch (error) {
-      const wasAborted = error instanceof DOMException && error.name === "AbortError";
-      setSaveMessage(wasAborted
-        ? "공유창이 닫혔어요. 파일로 받으려면 아래 ‘영상 파일 다운로드’를 눌러 주세요."
-        : "공유창을 열 수 없어요. 아래 ‘영상 파일 다운로드’를 눌러 주세요.");
+    } catch {
+      setSaveMessage("파일 공유를 완료하지 못했어요. 위에서 파일을 내려받은 뒤 파일 앱에서 공유할 수 있어요.");
+    } finally {
+      setIsSharing(false);
     }
   }
 
@@ -1448,9 +1451,10 @@ export default function LPVideoMaker() {
             </div>
             <div className="render-summary">
               <span>{dims.width} × {dims.height}px</span>
-              <span>예상 최대 {estimatedBytes ? formatBytes(estimatedBytes) : "—"}</span>
+              <span>예상 용량 {estimatedBytes ? `약 ${formatBytes(estimatedBytes)}` : "—"}</span>
             </div>
             {quality === "fast" && <p className="quality-note">15fps로 기기 부담과 용량을 줄여요. 완성 시간은 녹음 길이와 같아요.</p>}
+            {quality === "full" && <p className="quality-note">30fps · 영상 9Mbps 목표. 실제 파일 크기는 기기와 영상에 따라 달라요.</p>}
             {isRendering && (
               <div className="progress-wrap" aria-live="polite">
                 <div><span>{isRenderPaused ? "영상 만들기 안전 일시정지" : "LP가 녹음 끝까지 돌아가는 중"}</span><b>{Math.round(progress * 100)}%</b></div>
@@ -1475,12 +1479,19 @@ export default function LPVideoMaker() {
             <section className="output-card">
               <div className="output-heading"><span>✓</span><div><h2>영상이 완성됐어요</h2><p>{output.file.name} · {formatBytes(output.file.size)}</p></div></div>
               <video src={output.url} controls playsInline preload="metadata" />
-              <button className="share-button" onClick={shareOutput}>아이폰에 저장 · 공유</button>
-              <a className="make-button" href={output.url} download={output.file.name} style={{ textDecoration: "none" }}>
+              <a
+                className="share-button"
+                href={output.url}
+                download={output.file.name}
+                onClick={() => setSaveMessage("다운로드 확인창이 뜨면 ‘다운로드’를 누르고, 파일 앱에서 받은 영상을 확인해 주세요.")}
+                style={{ textDecoration: "none" }}
+              >
                 영상 파일 다운로드
               </a>
-              <p>공유창에서 <b>비디오 저장</b> 또는 <b>파일에 저장</b>을 선택할 수 있어요.</p>
-              {saveMessage && <p role="status">{saveMessage}</p>}
+              <button className="make-button" onClick={shareOutput} disabled={isSharing}>
+                {isSharing ? "공유 준비 중…" : "공유창 열기"}
+              </button>
+              <p role="status">{saveMessage || "아이폰에서 내려받은 영상은 파일 앱의 다운로드 폴더에서 확인할 수 있어요."}</p>
             </section>
           )}
         </div>
