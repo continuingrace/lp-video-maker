@@ -705,7 +705,6 @@ export default function LPVideoMaker() {
   const [output, setOutput] = useState<{ url: string; file: File } | null>(null);
   const [message, setMessage] = useState("");
   const [saveMessage, setSaveMessage] = useState("");
-  const [isSharing, setIsSharing] = useState(false);
   const [installHint, setInstallHint] = useState(false);
   const [projectStatus, setProjectStatus] = useState("저장한 프로젝트를 확인하는 중이에요.");
   const [projectSavedAt, setProjectSavedAt] = useState<number | null>(null);
@@ -1579,25 +1578,6 @@ export default function LPVideoMaker() {
     }
   }
 
-  async function shareOutput() {
-    if (!output || isSharing) return;
-    const shareData = { files: [output.file] };
-    try {
-      if (!navigator.share || !navigator.canShare?.(shareData)) {
-        setSaveMessage("이 환경에서는 영상 파일을 바로 공유할 수 없어요. 위에서 파일을 내려받아 주세요.");
-        return;
-      }
-
-      setIsSharing(true);
-      setSaveMessage("");
-      await navigator.share(shareData);
-    } catch {
-      setSaveMessage("파일 공유를 완료하지 못했어요. 위에서 파일을 내려받은 뒤 파일 앱에서 공유할 수 있어요.");
-    } finally {
-      setIsSharing(false);
-    }
-  }
-
   const ready = Boolean(audioFile && imageFile && duration);
 
   const renderFontControls = (
@@ -1932,9 +1912,6 @@ export default function LPVideoMaker() {
               >
                 영상 파일 다운로드
               </a>
-              <button className="make-button" onClick={shareOutput} disabled={isSharing}>
-                {isSharing ? "공유 준비 중…" : "공유창 열기"}
-              </button>
               <p role="status">{saveMessage || "아이폰에서 내려받은 영상은 파일 앱의 다운로드 폴더에서 확인할 수 있어요."}</p>
             </section>
           )}
