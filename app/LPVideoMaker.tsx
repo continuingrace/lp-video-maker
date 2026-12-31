@@ -430,13 +430,13 @@ function drawFrame(
       return Math.max(short * .04, Math.min(w - short * .04, base + (textOffsetX / 100) * w * .22));
     };
     let nextTop = blockTop + shiftY;
-    ctx.font = `700 ${Math.round(titleFontSize)}px -apple-system, BlinkMacSystemFont, "Pretendard", sans-serif`;
+    ctx.font = `700 ${Math.round(titleFontSize)}px "SUIT Variable", SUIT, -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif`;
     if (title) {
       drawTextLines(ctx, title, anchorX(titleAlign), nextTop + titleFontSize, w - short * .18, titleFontSize, titleInternalLineHeight, titleAlign, titleColor, titleOpacity);
       nextTop += titleHeight + textGap;
     }
     if (subtitle) {
-      ctx.font = `500 ${Math.round(subtitleFontSize)}px -apple-system, BlinkMacSystemFont, "Pretendard", sans-serif`;
+      ctx.font = `500 ${Math.round(subtitleFontSize)}px "SUIT Variable", SUIT, -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif`;
       drawTextLines(ctx, subtitle, anchorX(subtitleAlign), nextTop + subtitleFontSize, w - short * .18, subtitleFontSize, subtitleInternalLineHeight, subtitleAlign, subtitleColor, subtitleOpacity);
     }
   }
@@ -452,7 +452,7 @@ function drawFrame(
       ctx.fillStyle = colorWithOpacity(item.color, item.opacity);
       ctx.textAlign = item.align;
       ctx.textBaseline = "middle";
-      ctx.font = `600 ${Math.round(short * (item.size / 100))}px -apple-system, BlinkMacSystemFont, "Pretendard", sans-serif`;
+      ctx.font = `600 ${Math.round(short * (item.size / 100))}px "SUIT Variable", SUIT, -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif`;
       ctx.fillText(item.text, w * (item.x / 100), h * (item.y / 100), w - short * .16);
       ctx.restore();
     });
@@ -705,6 +705,14 @@ export default function LPVideoMaker() {
     canvasRef.current.height = dims.height;
     paintStill();
   }, [dims, paintStill]);
+
+  // SUIT 웹폰트가 늦게 도착해도 캔버스 글자가 같은 서체로 다시 그려지도록 한다.
+  useEffect(() => {
+    if (!("fonts" in document) || !document.fonts?.ready) return;
+    let cancelled = false;
+    void document.fonts.ready.then(() => { if (!cancelled) paintStillRef.current(); });
+    return () => { cancelled = true; };
+  }, []);
 
   useEffect(() => {
     if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js", { scope: "./" }).catch(() => undefined);
