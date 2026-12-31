@@ -7,6 +7,15 @@
   font-display: swap;
 }
 
+@font-face {
+  font-family: "Pretendard Variable";
+  src: url("./fonts/PretendardVariable.woff2") format("woff2-variations"),
+       url("./fonts/PretendardVariable.woff2") format("woff2");
+  font-weight: 45 920;
+  font-style: normal;
+  font-display: swap;
+}
+
 :root {
   --ink: #171713;
   --paper: #f3f0e8;
@@ -120,6 +129,26 @@ button { color: inherit; }
 .style-card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; color: #5f5d56; font-size: 13px; }
 .style-card-head .color-control span { font-size: 12px; }
 .style-sliders { margin-top: 10px; }
+.font-controls { display: grid; grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr); gap: 10px 12px; margin-top: 11px; }
+.select-control { min-width: 0; display: block; }
+.select-control > span { display: block; margin-bottom: 6px; color: #5f5d56; font-size: 12px; font-weight: 750; }
+.select-control select { width: 100%; height: 42px; padding: 0 32px 0 11px; border: 1px solid #d6d1c5; border-radius: 10px; outline: none; background-color: #f8f6ef; background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5 6 6.5 11 1.5' fill='none' stroke='%235f5d56' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); background-repeat: no-repeat; background-position: right 11px center; background-size: 11px 7px; color: var(--ink); font: inherit; font-size: 16px; line-height: 1.2; cursor: pointer; appearance: none; -webkit-appearance: none; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.select-control select:focus { border-color: #6e6d63; box-shadow: 0 0 0 3px rgba(40,40,35,.08); }
+.extra-text-fonts { margin-top: 10px; }
+.custom-font-box { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 14px; padding: 12px; border: 1px solid #d9d5ca; border-radius: 13px; background: #fffefa; }
+.custom-font-copy { min-width: 0; }
+.custom-font-copy b { display: block; margin-bottom: 3px; color: #5f5d56; font-size: 13px; }
+.custom-font-copy p { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.45; }
+.custom-font-add { position: relative; flex: none; min-height: 38px; padding: 0 12px; display: inline-flex; align-items: center; justify-content: center; border-radius: 10px; background: var(--ink); color: #fff; font-size: 12px; font-weight: 800; cursor: pointer; white-space: nowrap; }
+.custom-font-add input { position: absolute; width: 1px; height: 1px; overflow: hidden; opacity: 0; }
+.custom-font-add.busy { opacity: .55; cursor: default; }
+.custom-font-list { list-style: none; margin: 9px 0 0; padding: 0; display: grid; gap: 6px; }
+.custom-font-list li { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border: 1px solid #e2ded3; border-radius: 10px; background: #faf8f1; font-size: 13px; }
+.custom-font-list li span { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 650; color: var(--ink); }
+.custom-font-list li small { flex: none; color: #8e8b82; font-size: 12px; }
+.custom-font-list li button { flex: none; min-height: 28px; padding: 0 9px; border: 0; background: transparent; color: #9b5548; font-size: 12px; font-weight: 750; cursor: pointer; }
+.custom-font-message { margin: 9px 0 0; padding: 9px 11px; border-radius: 10px; background: #eff2dd; color: #5c6236; font-size: 12px; line-height: 1.5; }
+.custom-font-message.error { background: #fff0eb; color: #8d3f2d; }
 .text-gap-control { margin-top: 14px; padding: 12px; border: 1px solid #d9d5ca; border-radius: 13px; background: #fffefa; }
 .extra-text-color { justify-content: space-between; margin-top: 10px; }
 .align-row.compact { margin-top: 10px; }
@@ -208,6 +237,8 @@ footer p { margin: 0; text-align: right; }
   .project-save-card button { width: 100%; }
   .render-paused-card { align-items: stretch; flex-direction: column; }
   .render-paused-card button { width: 100%; }
+  .custom-font-box { align-items: stretch; flex-direction: column; gap: 10px; }
+  .font-controls { gap: 10px; }
   .segmented.ratio-grid button { font-size: 12px; }
   footer { display: block; text-align: center; line-height: 1.55; }
   footer p { margin-top: 6px; text-align: center; }

@@ -6,10 +6,12 @@ type RatioKey = "portrait" | "portrait45" | "square" | "landscape";
 type QualityKey = "fast" | "compact" | "full";
 type TextPositionKey = "below" | "bottom";
 type TextAlignKey = "left" | "center" | "right";
-type ExtraTextItem = { id: string; text: string; align: TextAlignKey; x: number; y: number; size: number; opacity: number; color: string };
+type ExtraTextItem = { id: string; text: string; align: TextAlignKey; x: number; y: number; size: number; opacity: number; color: string; font: string; weight: number };
 type RenderWakeLock = { release: () => Promise<void>; released?: boolean };
 type ManualCanvasTrack = MediaStreamTrack & { requestFrame?: () => void };
 type StoredFile = { blob: Blob; name: string; type: string; lastModified: number };
+type CustomFontItem = { id: string; family: string; label: string; fileName: string; size: number; data: ArrayBuffer };
+type StoredCustomFont = { id: string; label: string; fileName: string; size: number; data: ArrayBuffer };
 type SavedProject = {
   version: 1;
   savedAt: number;
@@ -17,6 +19,7 @@ type SavedProject = {
   background: StoredFile | null;
   label: StoredFile | null;
   labelUsesBackground: boolean;
+  customFonts?: StoredCustomFont[];
   settings: {
     ratio: RatioKey; quality: QualityKey; title: string; subtitle: string; textPosition: TextPositionKey;
     titleAlign: TextAlignKey; subtitleAlign: TextAlignKey; textOffsetX: number; textOffsetY: number;
@@ -25,8 +28,172 @@ type SavedProject = {
     labelZoom: number; labelOffsetX: number; labelOffsetY: number; lightDirection: number; rimMotion: number;
     filterColor: string; filterOpacity: number; grainEnabled: boolean; grainAmount: number;
     extraTexts: ExtraTextItem[]; accent: string;
+    titleFont?: string; subtitleFont?: string; titleWeight?: number; subtitleWeight?: number;
   };
 };
+
+const DEFAULT_FONT_KEY = "suit";
+const DEFAULT_TITLE_WEIGHT = 700;
+const DEFAULT_SUBTITLE_WEIGHT = 500;
+const DEFAULT_EXTRA_WEIGHT = 600;
+const MAX_CUSTOM_FONT_BYTES = 30 * 1024 * 1024;
+const ENCODE_FINALIZE_TIMEOUT_MS = 30000;
+const RENDER_END_HOLD_MS = 400;
+
+const FALLBACK_FONT_TAIL = '-apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif';
+const FONT_OPTIONS: { key: string; label: string; stack: string; loadFamily?: string }[] = [
+  { key: "suit", label: "SUIT", stack: `"SUIT Variable", SUIT, ${FALLBACK_FONT_TAIL}`, loadFamily: "SUIT Variable" },
+  { key: "pretendard", label: "Pretendard", stack: `"Pretendard Variable", Pretendard, ${FALLBACK_FONT_TAIL}`, loadFamily: "Pretendard Variable" },
+  { key: "gothic", label: "기본 고딕", stack: FALLBACK_FONT_TAIL },
+  { key: "myeongjo", label: "명조", stack: '"AppleMyungjo", "Nanum Myeongjo", "Noto Serif KR", Georgia, serif' },
+  { key: "mono", label: "모노", stack: "ui-monospace, SFMono-Regular, Menlo, monospace" },
+];
+const WEIGHT_OPTIONS: { value: number; label: string }[] = [
+  { value: 300, label: "얇게" },
+  { value: 400, label: "보통" },
+  { value: 500, label: "중간" },
+  { value: 600, label: "약간 굵게" },
+  { value: 700, label: "굵게" },
+  { value: 800, label: "아주 굵게" },
+];
+
+function customFontFamily(id: string) {
+  return `LPCustomFont_${id}`;
+}
+
+function customFontKey(id: string) {
+  return `custom:${id}`;
+}
+
+function resolveFontStack(key: string | undefined, customFonts: CustomFontItem[]) {
+  if (key && key.startsWith("custom:")) {
+    const found = customFonts.find((font) => font.id === key.slice("custom:".length));
+    if (found) return `"${found.family}", "SUIT Variable", SUIT, ${FALLBACK_FONT_TAIL}`;
+  }
+  return (FONT_OPTIONS.find((option) => option.key === key) ?? FONT_OPTIONS[0]).stack;
+}
+
+function fontLoadFamily(key: string | undefined, customFonts: CustomFontItem[]) {
+  if (key && key.startsWith("custom:")) {
+    return customFonts.find((font) => font.id === key.slice("custom:".length))?.family ?? null;
+  }
+  return FONT_OPTIONS.find((option) => option.key === key)?.loadFamily ?? null;
+}
+
+function normalizeFontKey(key: string | undefined, customFonts: CustomFontItem[]) {
+  if (key && key.startsWith("custom:")) {
+    return customFonts.some((font) => customFontKey(font.id) === key) ? key : DEFAULT_FONT_KEY;
+  }
+  return FONT_OPTIONS.some((option) => option.key === key) ? key! : DEFAULT_FONT_KEY;
+}
+
+function normalizeWeight(value: unknown, fallback: number) {
+  const weight = typeof value === "number" ? value : Number(value);
+  return WEIGHT_OPTIONS.some((option) => option.value === weight) ? weight : fallback;
+}
+
+// WOFF2 사양의 알려진 테이블 태그 목록(63개, 0~62). 63이면 파일에 태그가 직접 적혀 있다.
+const WOFF2_KNOWN_TAGS = [
+  "cmap", "head", "hhea", "hmtx", "maxp", "name", "OS/2", "post", "cvt ", "fpgm", "glyf", "loca", "prep", "CFF ", "VORG", "EBDT",
+  "EBLC", "gasp", "hdmx", "kern", "LTSH", "PCLT", "VDMX", "vhea", "vmtx", "BASE", "GDEF", "GPOS", "GSUB", "EBSC", "JSTF", "MATH",
+  "CBDT", "CBLC", "COLR", "CPAL", "SVG ", "sbix", "acnt", "avar", "bdat", "bloc", "bsln", "cvar", "fdsc", "feat", "fmtx", "fvar",
+  "gvar", "hsty", "just", "lcar", "mort", "morx", "opbd", "prop", "trak", "Zapf", "Silf", "Glat", "Gloc", "Feat", "Sill",
+];
+
+function tagAt(view: DataView, offset: number) {
+  if (offset + 4 > view.byteLength) return "";
+  return String.fromCharCode(view.getUint8(offset), view.getUint8(offset + 1), view.getUint8(offset + 2), view.getUint8(offset + 3));
+}
+
+// 가변 폰트인지(fvar 테이블)와 기본 굵기(OS/2 usWeightClass)를 폰트 파일에서 직접 읽는다.
+// 가변 폰트는 굵기 범위를 선언해야 300~800이 실제로 달라지고, 일반 폰트는 기본 굵기를 선언해야 합성 굵기가 동작한다.
+function inspectFontFile(data: ArrayBuffer): { variable: boolean; weight: number | null } {
+  try {
+    const view = new DataView(data);
+    const bytes = new Uint8Array(data);
+    const signature = tagAt(view, 0);
+    if (signature === "wOF2") {
+      const numTables = view.getUint16(12);
+      let pos = 48;
+      const readBase128 = () => {
+        for (let i = 0; i < 5; i += 1) {
+          const byte = bytes[pos];
+          pos += 1;
+          if ((byte & 0x80) === 0) break;
+        }
+      };
+      for (let i = 0; i < numTables; i += 1) {
+        const flags = bytes[pos];
+        pos += 1;
+        const tagIndex = flags & 0x3f;
+        const transformVersion = (flags >> 6) & 0x03;
+        let tableTag = WOFF2_KNOWN_TAGS[tagIndex] ?? "";
+        if (tagIndex === 63) {
+          tableTag = tagAt(view, pos);
+          pos += 4;
+        }
+        if (tableTag === "fvar") return { variable: true, weight: null };
+        const transformed = tableTag === "glyf" || tableTag === "loca" ? transformVersion === 0 : transformVersion !== 0;
+        readBase128();
+        if (transformed) readBase128();
+      }
+      return { variable: false, weight: null };
+    }
+    if (signature === "wOFF") {
+      const numTables = view.getUint16(12);
+      let variable = false;
+      let weight: number | null = null;
+      for (let i = 0; i < numTables; i += 1) {
+        const record = 44 + i * 20;
+        if (record + 20 > data.byteLength) break;
+        const tableTag = tagAt(view, record);
+        if (tableTag === "fvar") variable = true;
+        if (tableTag === "OS/2") {
+          const offset = view.getUint32(record + 4);
+          const compressedLength = view.getUint32(record + 8);
+          const originalLength = view.getUint32(record + 12);
+          if (compressedLength === originalLength && offset + 6 <= data.byteLength) weight = view.getUint16(offset + 4);
+        }
+      }
+      return { variable, weight };
+    }
+    if (signature === "\u0000\u0001\u0000\u0000" || signature === "OTTO" || signature === "true") {
+      const numTables = view.getUint16(4);
+      let variable = false;
+      let weight: number | null = null;
+      for (let i = 0; i < numTables; i += 1) {
+        const record = 12 + i * 16;
+        if (record + 16 > data.byteLength) break;
+        const tableTag = tagAt(view, record);
+        if (tableTag === "fvar") variable = true;
+        if (tableTag === "OS/2") {
+          const offset = view.getUint32(record + 8);
+          if (offset + 6 <= data.byteLength) weight = view.getUint16(offset + 4);
+        }
+      }
+      return { variable, weight };
+    }
+  } catch {
+    // 폰트 구조를 해석하지 못하면 기본 방식(일반 폰트)으로 등록한다.
+  }
+  return { variable: false, weight: null };
+}
+
+function fontFaceDescriptors(data: ArrayBuffer): FontFaceDescriptors | undefined {
+  const info = inspectFontFile(data);
+  if (info.variable) return { weight: "100 900", style: "normal" };
+  if (info.weight && Number.isFinite(info.weight)) return { weight: String(Math.min(1000, Math.max(1, info.weight))), style: "normal" };
+  return undefined;
+}
+
+function saveFailureHint(error: unknown) {
+  const name = error instanceof Error || error instanceof DOMException ? error.name : "";
+  if (name === "SecurityError" || name === "NotAllowedError") return "브라우저가 이 기기의 저장을 막고 있어요. 시크릿 모드나 사이트 저장 설정을 확인해 주세요.";
+  if (name === "InvalidStateError" || name === "VersionError") return "저장 공간을 다른 탭이 쓰고 있거나 예전 데이터와 충돌했어요. 앱을 다시 열어 시도해 주세요.";
+  if (name === "DataCloneError") return "내 폰트처럼 큰 데이터를 복사하지 못했어요. 내 폰트를 빼고 다시 저장해 주세요.";
+  if (name === "UnknownError" || name === "AbortError") return "기기 저장 공간에 문제가 생겼어요. 저장 공간을 확인한 뒤 다시 시도해 주세요.";
+  return name ? `원인: ${name}. 저장 공간을 확인한 뒤 다시 시도해 주세요.` : "저장 공간을 확인한 뒤 다시 시도해 주세요.";
+}
 
 const PROJECT_DB = "lp-video-maker-projects";
 const PROJECT_STORE = "projects";
@@ -321,6 +488,8 @@ function drawFrame(
   rimMotion: number,
   grainAmount: number,
   extraTexts: ExtraTextItem[],
+  textFonts: { title: string; subtitle: string; titleWeight: number; subtitleWeight: number },
+  fontStackFor: (key: string) => string,
 ) {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
@@ -430,13 +599,13 @@ function drawFrame(
       return Math.max(short * .04, Math.min(w - short * .04, base + (textOffsetX / 100) * w * .22));
     };
     let nextTop = blockTop + shiftY;
-    ctx.font = `700 ${Math.round(titleFontSize)}px "SUIT Variable", SUIT, -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif`;
+    ctx.font = `${textFonts.titleWeight} ${Math.round(titleFontSize)}px ${fontStackFor(textFonts.title)}`;
     if (title) {
       drawTextLines(ctx, title, anchorX(titleAlign), nextTop + titleFontSize, w - short * .18, titleFontSize, titleInternalLineHeight, titleAlign, titleColor, titleOpacity);
       nextTop += titleHeight + textGap;
     }
     if (subtitle) {
-      ctx.font = `500 ${Math.round(subtitleFontSize)}px "SUIT Variable", SUIT, -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif`;
+      ctx.font = `${textFonts.subtitleWeight} ${Math.round(subtitleFontSize)}px ${fontStackFor(textFonts.subtitle)}`;
       drawTextLines(ctx, subtitle, anchorX(subtitleAlign), nextTop + subtitleFontSize, w - short * .18, subtitleFontSize, subtitleInternalLineHeight, subtitleAlign, subtitleColor, subtitleOpacity);
     }
   }
@@ -452,7 +621,7 @@ function drawFrame(
       ctx.fillStyle = colorWithOpacity(item.color, item.opacity);
       ctx.textAlign = item.align;
       ctx.textBaseline = "middle";
-      ctx.font = `600 ${Math.round(short * (item.size / 100))}px "SUIT Variable", SUIT, -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif`;
+      ctx.font = `${normalizeWeight(item.weight, DEFAULT_EXTRA_WEIGHT)} ${Math.round(short * (item.size / 100))}px ${fontStackFor(item.font ?? DEFAULT_FONT_KEY)}`;
       ctx.fillText(item.text, w * (item.x / 100), h * (item.y / 100), w - short * .16);
       ctx.restore();
     });
@@ -482,6 +651,8 @@ export default function LPVideoMaker() {
   const pauseRenderRef = useRef<() => void>(() => undefined);
   const lastProgressRef = useRef(0);
   const finishPlaybackRef = useRef<(() => void) | null>(null);
+  const finalizeCancelRef = useRef<(() => void) | null>(null);
+  const customFontFacesRef = useRef<Map<string, FontFace>>(new Map());
 
   const [audioFile, setAudioFile] = useState<File | null>(null);
   const [imageFile, setImageFile] = useState<File | null>(null);
@@ -504,6 +675,14 @@ export default function LPVideoMaker() {
   const [subtitleOpacity, setSubtitleOpacity] = useState(72);
   const [titleColor, setTitleColor] = useState("#fffdf5");
   const [subtitleColor, setSubtitleColor] = useState("#fffdf5");
+  const [titleFont, setTitleFont] = useState(DEFAULT_FONT_KEY);
+  const [subtitleFont, setSubtitleFont] = useState(DEFAULT_FONT_KEY);
+  const [titleWeight, setTitleWeight] = useState(DEFAULT_TITLE_WEIGHT);
+  const [subtitleWeight, setSubtitleWeight] = useState(DEFAULT_SUBTITLE_WEIGHT);
+  const [customFonts, setCustomFonts] = useState<CustomFontItem[]>([]);
+  const [isFontBusy, setIsFontBusy] = useState(false);
+  const [customFontNotice, setCustomFontNotice] = useState<{ text: string; error: boolean } | null>(null);
+  const [isFinalizing, setIsFinalizing] = useState(false);
   const [imageZoom, setImageZoom] = useState(100);
   const [imageOffsetX, setImageOffsetX] = useState(0);
   const [imageOffsetY, setImageOffsetY] = useState(0);
@@ -542,6 +721,8 @@ export default function LPVideoMaker() {
   }, [quality, ratio]);
 
   const estimatedBytes = duration ? (duration * (QUALITIES[quality].bitrate + QUALITIES[quality].audioBitrate)) / 8 : 0;
+
+  const fontStackFor = useCallback((key: string) => resolveFontStack(key, customFonts), [customFonts]);
 
   const paintStill = useCallback((angle = 0) => {
     if (!canvasRef.current) return;
@@ -593,8 +774,10 @@ export default function LPVideoMaker() {
       rimMotion,
       grainEnabled ? grainAmount : 0,
       extraTexts,
+      { title: titleFont, subtitle: subtitleFont, titleWeight, subtitleWeight },
+      fontStackFor,
     );
-  }, [title, subtitle, accent, textPosition, titleAlign, subtitleAlign, textOffsetX, textOffsetY, titleSize, subtitleSize, textGapSize, titleOpacity, subtitleOpacity, titleColor, subtitleColor, imageFile, imageZoom, imageOffsetX, imageOffsetY, labelZoom, labelOffsetX, labelOffsetY, lightDirection, rimMotion, filterColor, filterOpacity, grainEnabled, grainAmount, extraTexts]);
+  }, [title, subtitle, accent, textPosition, titleAlign, subtitleAlign, textOffsetX, textOffsetY, titleSize, subtitleSize, textGapSize, titleOpacity, subtitleOpacity, titleColor, subtitleColor, titleFont, subtitleFont, titleWeight, subtitleWeight, fontStackFor, imageFile, imageZoom, imageOffsetX, imageOffsetY, labelZoom, labelOffsetX, labelOffsetY, lightDirection, rimMotion, filterColor, filterOpacity, grainEnabled, grainAmount, extraTexts]);
 
   useEffect(() => {
     paintStillRef.current = paintStill;
@@ -612,6 +795,8 @@ export default function LPVideoMaker() {
       size: 3.2,
       opacity: 100,
       color: "#fffdf5",
+      font: DEFAULT_FONT_KEY,
+      weight: DEFAULT_EXTRA_WEIGHT,
     }]);
   }
 
@@ -647,6 +832,31 @@ export default function LPVideoMaker() {
           return;
         }
         const settings = project.settings;
+        const restoredFonts: CustomFontItem[] = [];
+        if ("fonts" in document) {
+          for (const storedFont of Array.isArray(project.customFonts) ? project.customFonts : []) {
+            if (!storedFont?.id || !storedFont.data) continue;
+            try {
+              const data = storedFont.data instanceof ArrayBuffer ? storedFont.data : await new Response(storedFont.data).arrayBuffer();
+              const family = customFontFamily(storedFont.id);
+              const face = new FontFace(family, data, fontFaceDescriptors(data));
+              await face.load();
+              document.fonts.add(face);
+              customFontFacesRef.current.set(storedFont.id, face);
+              restoredFonts.push({
+                id: storedFont.id, family,
+                label: storedFont.label || storedFont.fileName || "내 폰트",
+                fileName: storedFont.fileName || "font",
+                size: storedFont.size ?? data.byteLength,
+                data,
+              });
+            } catch {
+              // 저장해 둔 내 폰트를 다시 등록하지 못해도 나머지 프로젝트는 그대로 불러온다.
+            }
+          }
+        }
+        if (cancelled) return;
+        if (restoredFonts.length) setCustomFonts(restoredFonts);
         setRatio(settings.ratio); setQuality(settings.quality); setTitle(settings.title); setSubtitle(settings.subtitle);
         setTextPosition(settings.textPosition); setTitleAlign(settings.titleAlign); setSubtitleAlign(settings.subtitleAlign);
         setTextOffsetX(settings.textOffsetX); setTextOffsetY(settings.textOffsetY); setTitleSize(settings.titleSize);
@@ -656,7 +866,16 @@ export default function LPVideoMaker() {
         setLabelZoom(settings.labelZoom); setLabelOffsetX(settings.labelOffsetX); setLabelOffsetY(settings.labelOffsetY);
         setLightDirection(settings.lightDirection); setRimMotion(settings.rimMotion); setFilterColor(settings.filterColor);
         setFilterOpacity(settings.filterOpacity); setGrainEnabled(settings.grainEnabled); setGrainAmount(settings.grainAmount);
-        setExtraTexts(settings.extraTexts); setAccent(settings.accent);
+        setExtraTexts((Array.isArray(settings.extraTexts) ? settings.extraTexts : []).map((item) => ({
+          ...item,
+          font: normalizeFontKey(item.font, restoredFonts),
+          weight: normalizeWeight(item.weight, DEFAULT_EXTRA_WEIGHT),
+        })));
+        setTitleFont(normalizeFontKey(settings.titleFont, restoredFonts));
+        setSubtitleFont(normalizeFontKey(settings.subtitleFont, restoredFonts));
+        setTitleWeight(normalizeWeight(settings.titleWeight, DEFAULT_TITLE_WEIGHT));
+        setSubtitleWeight(normalizeWeight(settings.subtitleWeight, DEFAULT_SUBTITLE_WEIGHT));
+        setAccent(settings.accent);
 
         const restoredAudio = restoreFile(project.audio);
         if (restoredAudio) {
@@ -713,6 +932,75 @@ export default function LPVideoMaker() {
     void document.fonts.ready.then(() => { if (!cancelled) paintStillRef.current(); });
     return () => { cancelled = true; };
   }, []);
+
+  // 제목·설명·추가 텍스트에 고른 웹폰트(Pretendard 등)가 필요한 순간에만 불려오고, 도착하면 캔버스를 다시 그린다.
+  useEffect(() => {
+    if (!("fonts" in document) || !document.fonts?.load) return;
+    const keys = new Set<string>([titleFont, subtitleFont, ...extraTexts.map((item) => item.font ?? DEFAULT_FONT_KEY)]);
+    const loads: Promise<unknown>[] = [];
+    keys.forEach((key) => {
+      const family = fontLoadFamily(key, customFonts);
+      if (!family) return;
+      loads.push(document.fonts.load(`700 32px "${family}"`).catch(() => []));
+    });
+    if (!loads.length) return;
+    let cancelled = false;
+    void Promise.all(loads).then(() => { if (!cancelled) paintStillRef.current(); });
+    return () => { cancelled = true; };
+  }, [titleFont, subtitleFont, extraTexts, customFonts]);
+
+  async function onCustomFont(event: ChangeEvent<HTMLInputElement>) {
+    const input = event.currentTarget;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file) return;
+    if (!/\.(ttf|otf|woff2?)$/i.test(file.name)) {
+      setCustomFontNotice({ text: "폰트 파일 형식이 아니에요. .ttf, .otf, .woff, .woff2 파일을 골라 주세요.", error: true });
+      return;
+    }
+    if (file.size > MAX_CUSTOM_FONT_BYTES) {
+      setCustomFontNotice({ text: `폰트 파일이 너무 커요. 30MB 이하의 폰트를 골라 주세요. (${formatBytes(file.size)})`, error: true });
+      return;
+    }
+    if (file.size < 12) {
+      setCustomFontNotice({ text: "파일이 비어 있어 폰트로 읽지 못했어요. 다른 폰트 파일을 골라 주세요.", error: true });
+      return;
+    }
+    setIsFontBusy(true);
+    setCustomFontNotice(null);
+    try {
+      const data = await file.arrayBuffer();
+      const id = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+      const family = customFontFamily(id);
+      const face = new FontFace(family, data, fontFaceDescriptors(data));
+      await face.load();
+      document.fonts.add(face);
+      customFontFacesRef.current.set(id, face);
+      const label = file.name.replace(/\.[^.]+$/, "").trim() || file.name;
+      setCustomFonts((fonts) => [...fonts, { id, family, label, fileName: file.name, size: file.size, data }]);
+      setTitleFont(customFontKey(id));
+      setSubtitleFont(customFontKey(id));
+      setCustomFontNotice({ text: `‘${label}’ 폰트를 추가해 제목·설명에 바로 적용했어요.`, error: false });
+    } catch {
+      setCustomFontNotice({ text: "이 파일은 사용할 수 있는 폰트가 아니거나 파일이 손상됐어요. 다른 폰트 파일(.ttf, .otf, .woff, .woff2)을 골라 주세요.", error: true });
+    } finally {
+      setIsFontBusy(false);
+    }
+  }
+
+  function removeCustomFont(id: string) {
+    const face = customFontFacesRef.current.get(id);
+    if (face) {
+      try { document.fonts.delete(face); } catch { /* 이미 사라진 폰트면 그냥 넘어간다 */ }
+      customFontFacesRef.current.delete(id);
+    }
+    const key = customFontKey(id);
+    setCustomFonts((fonts) => fonts.filter((font) => font.id !== id));
+    setTitleFont((current) => current === key ? DEFAULT_FONT_KEY : current);
+    setSubtitleFont((current) => current === key ? DEFAULT_FONT_KEY : current);
+    setExtraTexts((items) => items.map((item) => item.font === key ? { ...item, font: DEFAULT_FONT_KEY } : item));
+    setCustomFontNotice(null);
+  }
 
   useEffect(() => {
     if ("serviceWorker" in navigator) navigator.serviceWorker.register("./sw.js", { scope: "./" }).catch(() => undefined);
@@ -780,7 +1068,9 @@ export default function LPVideoMaker() {
       const frameInterval = 1000 / targetFps;
       const renderLoop = () => {
         const audio = audioRef.current;
-        if (!audio || audio.paused || audio.ended || renderPausedRef.current || !renderActiveRef.current) return;
+        if (!audio || renderPausedRef.current || !renderActiveRef.current) return;
+        if (audio.ended) { finishPlaybackRef.current?.(); return; }
+        if (audio.paused) return;
         const frameStarted = performance.now();
         const videoTrack = renderStreamRef.current?.getVideoTracks()[0];
         if (!videoTrack || videoTrack.readyState !== "live") {
@@ -902,7 +1192,7 @@ export default function LPVideoMaker() {
       setIsProjectBusy(true);
       setProjectStatus("녹음과 사진, 설정을 저장하는 중이에요.");
       const savedAt = Date.now();
-      await saveProjectRecord({
+      const record: SavedProject = {
         version: 1,
         savedAt,
         audio: storeFile(audioFile),
@@ -912,16 +1202,36 @@ export default function LPVideoMaker() {
         settings: {
           ratio, quality, title, subtitle, textPosition, titleAlign, subtitleAlign, textOffsetX, textOffsetY,
           titleSize, subtitleSize, textGapSize, titleOpacity, subtitleOpacity, titleColor, subtitleColor,
+          titleFont, subtitleFont, titleWeight, subtitleWeight,
           imageZoom, imageOffsetX, imageOffsetY, labelZoom, labelOffsetX, labelOffsetY, lightDirection, rimMotion,
           filterColor, filterOpacity, grainEnabled, grainAmount, extraTexts, accent,
         },
-      });
+      };
+      let fontsSkipped = false;
+      if (customFonts.length) {
+        try {
+          await saveProjectRecord({
+            ...record,
+            customFonts: customFonts.map((font) => ({ id: font.id, label: font.label, fileName: font.fileName, size: font.size, data: font.data })),
+          });
+        } catch (fontError) {
+          // 내 폰트 데이터를 저장하지 못해도 나머지 프로젝트는 그대로 저장한다.
+          try {
+            await saveProjectRecord(record);
+            fontsSkipped = true;
+          } catch {
+            throw fontError;
+          }
+        }
+      } else {
+        await saveProjectRecord(record);
+      }
       if (navigator.storage?.persist) await navigator.storage.persist().catch(() => false);
       setProjectSavedAt(savedAt);
-      setProjectStatus("현재 프로젝트를 이 기기에 저장했어요.");
+      setProjectStatus(fontsSkipped ? "현재 프로젝트를 저장했어요. 내 폰트는 함께 저장하지 못해 다시 추가해야 해요." : "현재 프로젝트를 이 기기에 저장했어요.");
     } catch (error) {
       const quotaError = error instanceof DOMException && error.name === "QuotaExceededError";
-      setProjectStatus(quotaError ? "기기 저장 공간이 부족해요. 용량을 비운 뒤 다시 저장해 주세요." : "프로젝트 저장에 실패했어요. 다시 시도해 주세요.");
+      setProjectStatus(quotaError ? "기기 저장 공간이 부족해요. 용량을 비운 뒤 다시 저장해 주세요." : `프로젝트 저장에 실패했어요. ${saveFailureHint(error)}`);
     } finally {
       setIsProjectBusy(false);
     }
@@ -1014,6 +1324,10 @@ export default function LPVideoMaker() {
     renderPausedRef.current = false;
     finishPlaybackRef.current?.();
     finishPlaybackRef.current = null;
+    const cancelFinalize = finalizeCancelRef.current;
+    finalizeCancelRef.current = null;
+    cancelFinalize?.();
+    setIsFinalizing(false);
     setIsPreviewing(false);
     setIsRendering(false);
     setIsRenderPaused(false);
@@ -1142,32 +1456,101 @@ export default function LPVideoMaker() {
       await audio.play();
       animate("render");
 
+      let reachedEndByTime = false;
       await new Promise<void>((resolve) => {
+        let settled = false;
+        let nearEndSince = 0;
+        let watchId = 0;
+        const knownDuration = Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : duration;
+        const cleanup = () => {
+          if (watchId) window.clearInterval(watchId);
+          audio.removeEventListener("ended", onEnded);
+          if (finishPlaybackRef.current === finish) finishPlaybackRef.current = null;
+        };
         const finish = () => {
-          audio.removeEventListener("ended", finish);
+          if (settled) return;
+          settled = true;
+          cleanup();
           resolve();
         };
+        const onEnded = () => finish();
+        // ended 이벤트가 오지 않아도 재생이 끝자리에 도달한 상태가 잠시 유지되면 한 번만 안전하게 마무리한다.
+        const checkEnd = () => {
+          if (settled || !renderActiveRef.current) return;
+          const current = audioRef.current;
+          if (!current) return;
+          // 사용자가 앱을 벗어나 일시정지한 동안에는 끝자리 체크를 쉬고, 그 밖에는 ended 이벤트·ended 플래그 없이도 시간으로 끝을 확인한다.
+          if (renderPausedRef.current) { nearEndSince = 0; return; }
+          const limit = Number.isFinite(current.duration) && current.duration > 0 ? current.duration : knownDuration;
+          const atEnd = current.ended || (limit > 0 && current.currentTime >= limit - 0.12);
+          if (!atEnd) { nearEndSince = 0; return; }
+          if (!nearEndSince) nearEndSince = performance.now();
+          if (current.ended || performance.now() - nearEndSince >= RENDER_END_HOLD_MS) {
+            if (!current.ended) {
+              reachedEndByTime = true;
+              current.pause();
+            }
+            finish();
+          }
+        };
         finishPlaybackRef.current = finish;
-        audio.addEventListener("ended", finish, { once: true });
+        audio.addEventListener("ended", onEnded, { once: true });
+        watchId = window.setInterval(checkEnd, 120);
+        checkEnd();
       });
       finishPlaybackRef.current = null;
       renderActiveRef.current = false;
       renderPausedRef.current = false;
       setIsRenderPaused(false);
       stopAnimationLoop();
-      const cancelled = !audio.ended;
-      if (!cancelled) await new Promise((resolve) => window.setTimeout(resolve, 160));
+      const cancelled = !audio.ended && !reachedEndByTime;
+
+      // 녹화 종료·인코딩 마무리: onstop이 오지 않아도 무한히 기다리지 않도록 시간 제한을 두고, 중단 버튼은 즉시 듣는다.
+      let settleFinalize: ((value: "stopped" | "timeout" | "cancelled" | "error") => void) | null = null;
+      const finalizePromise = new Promise<"stopped" | "timeout" | "cancelled" | "error">((resolve) => {
+        let done = false;
+        let timeoutId = 0;
+        const settle = (value: "stopped" | "timeout" | "cancelled" | "error") => {
+          if (done) return;
+          done = true;
+          window.clearTimeout(timeoutId);
+          settleFinalize = null;
+          resolve(value);
+        };
+        settleFinalize = (value) => settle(value);
+        timeoutId = window.setTimeout(() => settle("timeout"), ENCODE_FINALIZE_TIMEOUT_MS);
+        completed.then(() => settle("stopped"), () => settle("error"));
+      });
+      finalizeCancelRef.current = () => settleFinalize?.("cancelled");
+      if (!cancelled) {
+        setIsFinalizing(true);
+        await new Promise((resolve) => window.setTimeout(resolve, 160));
+      }
+      try {
+        if (recorder.state === "recording") recorder.requestData();
+      } catch {
+        // 남은 버퍼를 미리 요청하지 못해도 stop은 그대로 진행한다.
+      }
       if (recorder.state !== "inactive") recorder.stop();
-      await completed;
+      const finalizeState = await finalizePromise;
+      finalizeCancelRef.current = null;
+      setIsFinalizing(false);
       releaseRenderWakeLock();
       cleanupRenderStream();
       recorderRef.current = null;
 
-      if (cancelled) {
+      if (cancelled || finalizeState === "cancelled") {
         setProgress(0);
         setIsRendering(false);
         paintStill();
+        if (finalizeState === "cancelled") setMessage("영상 만들기를 중단했어요.");
         return;
+      }
+      if (finalizeState === "timeout") {
+        throw new Error("영상 파일 마무리(인코딩)가 30초 안에 끝나지 않아 기다림을 멈췄어요. ‘용량 절약’이나 ‘빠른 저용량’으로 다시 만들어 주세요.");
+      }
+      if (finalizeState === "error") {
+        throw new Error("영상 기록 중 문제가 생겼어요.");
       }
 
       const finalType = (recorder.mimeType || mimeType || "video/mp4").split(";")[0].trim();
@@ -1183,6 +1566,8 @@ export default function LPVideoMaker() {
     } catch (error) {
       renderActiveRef.current = false;
       renderPausedRef.current = false;
+      finalizeCancelRef.current = null;
+      setIsFinalizing(false);
       setIsRendering(false);
       setIsRenderPaused(false);
       stopAnimationLoop();
@@ -1214,6 +1599,35 @@ export default function LPVideoMaker() {
   }
 
   const ready = Boolean(audioFile && imageFile && duration);
+
+  const renderFontControls = (
+    ariaPrefix: string,
+    fontKey: string,
+    weight: number,
+    onFont: (key: string) => void,
+    onWeight: (weight: number) => void,
+    className = "",
+  ) => (
+    <div className={`font-controls ${className}`.trim()}>
+      <label className="select-control">
+        <span>폰트</span>
+        <select aria-label={`${ariaPrefix} 폰트`} value={fontKey} onChange={(e) => onFont(e.target.value)}>
+          {FONT_OPTIONS.map((option) => <option key={option.key} value={option.key}>{option.label}</option>)}
+          {customFonts.length > 0 && (
+            <optgroup label="내 폰트">
+              {customFonts.map((font) => <option key={font.id} value={customFontKey(font.id)}>{font.label}</option>)}
+            </optgroup>
+          )}
+        </select>
+      </label>
+      <label className="select-control">
+        <span>굵기</span>
+        <select aria-label={`${ariaPrefix} 글자 굵기`} value={String(weight)} onChange={(e) => onWeight(Number(e.target.value))}>
+          {WEIGHT_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+        </select>
+      </label>
+    </div>
+  );
 
   return (
     <main className="app-shell">
@@ -1353,9 +1767,10 @@ export default function LPVideoMaker() {
               </div>
             </div>
             <div className="editor-section">
-              <div className="editor-heading"><div><h3>기본 텍스트 스타일</h3><p>제목·설명 스타일과 두 줄 사이 간격을 조절해요.</p></div><button className="reset-button" onClick={() => { setTitleSize(5.2); setSubtitleSize(2.5); setTextGapSize(2.2); setTitleOpacity(100); setSubtitleOpacity(72); setTitleColor("#fffdf5"); setSubtitleColor("#fffdf5"); }}>초기화</button></div>
+              <div className="editor-heading"><div><h3>기본 텍스트 스타일</h3><p>제목·설명의 폰트·굵기·스타일과 두 줄 사이 간격을 조절해요.</p></div><button className="reset-button" onClick={() => { setTitleSize(5.2); setSubtitleSize(2.5); setTextGapSize(2.2); setTitleOpacity(100); setSubtitleOpacity(72); setTitleColor("#fffdf5"); setSubtitleColor("#fffdf5"); setTitleFont(DEFAULT_FONT_KEY); setSubtitleFont(DEFAULT_FONT_KEY); setTitleWeight(DEFAULT_TITLE_WEIGHT); setSubtitleWeight(DEFAULT_SUBTITLE_WEIGHT); }}>초기화</button></div>
               <div className="base-text-style-card">
                 <div className="style-card-head"><b>제목</b><label className="color-control"><span>색상</span><input aria-label="제목 색상" type="color" value={titleColor} onChange={(e) => setTitleColor(e.target.value)} /></label></div>
+                {renderFontControls("제목", titleFont, titleWeight, setTitleFont, (weight) => setTitleWeight(normalizeWeight(weight, DEFAULT_TITLE_WEIGHT)))}
                 <div className="slider-grid style-sliders">
                   <label className="range-control"><span><b>글자 크기</b><small>{titleSize.toFixed(1)}%</small></span><input aria-label="제목 글자 크기" type="range" min="2.5" max="10" step="0.1" value={titleSize} onChange={(e) => setTitleSize(Number(e.target.value))} /></label>
                   <label className="range-control"><span><b>투명도</b><small>{titleOpacity}%</small></span><input aria-label="제목 투명도" type="range" min="0" max="100" value={titleOpacity} onChange={(e) => setTitleOpacity(Number(e.target.value))} /></label>
@@ -1363,12 +1778,32 @@ export default function LPVideoMaker() {
               </div>
               <div className="base-text-style-card">
                 <div className="style-card-head"><b>설명</b><label className="color-control"><span>색상</span><input aria-label="설명 색상" type="color" value={subtitleColor} onChange={(e) => setSubtitleColor(e.target.value)} /></label></div>
+                {renderFontControls("설명", subtitleFont, subtitleWeight, setSubtitleFont, (weight) => setSubtitleWeight(normalizeWeight(weight, DEFAULT_SUBTITLE_WEIGHT)))}
                 <div className="slider-grid style-sliders">
                   <label className="range-control"><span><b>글자 크기</b><small>{subtitleSize.toFixed(1)}%</small></span><input aria-label="설명 글자 크기" type="range" min="1.3" max="7" step="0.1" value={subtitleSize} onChange={(e) => setSubtitleSize(Number(e.target.value))} /></label>
                   <label className="range-control"><span><b>투명도</b><small>{subtitleOpacity}%</small></span><input aria-label="설명 투명도" type="range" min="0" max="100" value={subtitleOpacity} onChange={(e) => setSubtitleOpacity(Number(e.target.value))} /></label>
                 </div>
               </div>
               <label className="range-control text-gap-control"><span><b>제목과 설명 사이 간격</b><small>{textGapSize.toFixed(1)}%</small></span><input aria-label="제목과 설명 사이 간격" type="range" min="0" max="12" step="0.2" value={textGapSize} onChange={(e) => setTextGapSize(Number(e.target.value))} /></label>
+              <div className="custom-font-box">
+                <div className="custom-font-copy"><b>내 폰트</b><p>.ttf · .otf · .woff · .woff2 폰트를 이 기기에만 등록해요.</p></div>
+                <label className={`custom-font-add ${isFontBusy ? "busy" : ""}`}>
+                  <input type="file" accept=".ttf,.otf,.woff,.woff2,font/ttf,font/otf,font/woff,font/woff2" onChange={onCustomFont} disabled={isFontBusy} />
+                  {isFontBusy ? "읽는 중…" : "＋ 내 폰트 추가"}
+                </label>
+              </div>
+              {customFonts.length > 0 && (
+                <ul className="custom-font-list">
+                  {customFonts.map((font) => (
+                    <li key={font.id}>
+                      <span style={{ fontFamily: `"${font.family}"` }}>{font.label}</span>
+                      <small>{formatBytes(font.size)}</small>
+                      <button type="button" aria-label={`${font.label} 폰트 삭제`} onClick={() => removeCustomFont(font.id)}>삭제</button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {customFontNotice && <p className={`custom-font-message ${customFontNotice.error ? "error" : ""}`} role="status">{customFontNotice.text}</p>}
             </div>
             <div className="editor-section">
               <div className="editor-heading"><div><h3>추가 텍스트</h3><p>최대 6개까지 각각 자유롭게 배치할 수 있어요.</p></div><button className="add-text-button" onClick={addExtraText} disabled={extraTexts.length >= 6}>＋ 추가</button></div>
@@ -1379,6 +1814,7 @@ export default function LPVideoMaker() {
                     <div className="extra-text-head"><b>텍스트 {index + 1}</b><button aria-label={`텍스트 ${index + 1} 삭제`} onClick={() => setExtraTexts((items) => items.filter((candidate) => candidate.id !== item.id))}>삭제</button></div>
                     <input className="extra-text-input" aria-label={`추가 텍스트 ${index + 1} 내용`} value={item.text} maxLength={80} onChange={(e) => updateExtraText(item.id, { text: e.target.value })} />
                     <label className="color-control extra-text-color"><span>글자 색상</span><input aria-label={`추가 텍스트 ${index + 1} 색상`} type="color" value={item.color} onChange={(e) => updateExtraText(item.id, { color: e.target.value })} /></label>
+                    {renderFontControls(`추가 텍스트 ${index + 1}`, item.font ?? DEFAULT_FONT_KEY, item.weight ?? DEFAULT_EXTRA_WEIGHT, (font) => updateExtraText(item.id, { font }), (weight) => updateExtraText(item.id, { weight: normalizeWeight(weight, DEFAULT_EXTRA_WEIGHT) }), "extra-text-fonts")}
                     <div className="align-row compact">
                       <span>정렬</span>
                       <div className="segmented align-options">
@@ -1465,9 +1901,9 @@ export default function LPVideoMaker() {
             {quality === "full" && <p className="quality-note">30fps · 영상 9Mbps 목표. 실제 파일 크기는 기기와 영상에 따라 달라요.</p>}
             {isRendering && (
               <div className="progress-wrap" aria-live="polite">
-                <div><span>{isRenderPaused ? "영상 만들기 안전 일시정지" : "LP가 녹음 끝까지 돌아가는 중"}</span><b>{Math.round(progress * 100)}%</b></div>
+                <div><span>{isRenderPaused ? "영상 만들기 안전 일시정지" : isFinalizing ? "영상 파일 마무리 중" : "LP가 녹음 끝까지 돌아가는 중"}</span><b>{Math.round(progress * 100)}%</b></div>
                 <progress value={progress} max={1} />
-                <small>{isRenderPaused ? "다른 앱으로 이동해 영상과 소리를 함께 멈췄어요." : "다른 앱으로 이동하면 자동으로 일시정지돼요."} · {formatTime(progress * duration)} / {formatTime(duration)}</small>
+                <small>{isRenderPaused ? "다른 앱으로 이동해 영상과 소리를 함께 멈췄어요." : isFinalizing ? "녹화를 마치고 파일을 정리하고 있어요. ‘영상 만들기 중단’으로 언제든 멈출 수 있어요." : "다른 앱으로 이동하면 자동으로 일시정지돼요."} · {formatTime(progress * duration)} / {formatTime(duration)}</small>
               </div>
             )}
             {isRenderPaused && (
